@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -50,6 +51,21 @@ func TestQueryViewLoadError(t *testing.T) {
 		require.True(t, errors.Is(got, err))
 		require.Equal(t, merr.Status(err).GetCode(), merr.Status(got).GetCode())
 	}
+}
+
+func TestQueryViewLoadErrorKeepsExistingCollectionRetryable(t *testing.T) {
+	mockey.PatchConvey("not-found view for a known collection", t, func() {
+		mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
+		mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(
+			&querypb.GetQueryViewLoadInfoResponse{Status: merr.Status(merr.ErrCollectionNotFound)}, nil).Build()
+		exists := mockey.Mock((*metacache.MetaCache).HasCollectionID).Return(true).Build()
+
+		original := merr.Wrap(merr.ErrQueryViewNotReady, "view not published yet")
+		err := QueryViewLoadError(t.Context(), &namespaceRequeryMockNode{}, 1, nil, original)
+		require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
+		require.NotErrorIs(t, err, merr.ErrCollectionNotFound)
+		require.EqualValues(t, 1, exists.Times())
+	})
 }
 
 func TestQueryViewLoadErrorNormalizesStreamErrors(t *testing.T) {

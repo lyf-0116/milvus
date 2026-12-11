@@ -214,7 +214,27 @@ func runSingleFieldGroupByHotLoop(
 	var retSize int64
 
 	for i := int64(0); i < nq; i++ {
-		cursors := make([]int64, subSearchNum)
+		merge := newSearchMergeHeap(subSearchResultData, subSearchNqOffset, i)
+		var seenHits map[searchHitIdentity]struct{}
+		if subSearchNum > 1 {
+			seenHits = make(map[searchHitIdentity]struct{}, groupBound)
+		}
+		nextHit := func() (int, int64, bool) {
+			for {
+				subSearchIdx, resultDataIdx, ok := merge.Next()
+				if !ok {
+					return -1, -1, false
+				}
+				if seenHits != nil {
+					key := searchHitKeyAt(subSearchResultData[subSearchIdx], resultDataIdx)
+					if _, duplicate := seenHits[key]; duplicate {
+						continue
+					}
+					seenHits[key] = struct{}{}
+				}
+				return subSearchIdx, resultDataIdx, true
+			}
+		}
 		// Bucket stores just (subIdx, rowIdx) — id and score are re-fetched
 		// from the source shard at emit time. Saves 24B per accepted row
 		// plus interface-boxing allocs for int64/string pk values.
@@ -224,8 +244,8 @@ func runSingleFieldGroupByHotLoop(
 
 		var j int64
 		for j = 0; j < groupBound; {
-			subSearchIdx, resultDataIdx := selectHighestScoreIndex(ctx, subSearchResultData, subSearchNqOffset, cursors, i)
-			if subSearchIdx == -1 {
+			subSearchIdx, resultDataIdx, ok := nextHit()
+			if !ok {
 				break
 			}
 			groupByVal := subSearchGroupByValIterator[subSearchIdx](int(resultDataIdx))
@@ -245,7 +265,6 @@ func runSingleFieldGroupByHotLoop(
 				})
 				j++
 			}
-			cursors[subSearchIdx]++
 		}
 
 		for _, key := range groupByValList {
@@ -306,7 +325,27 @@ func runMultiFieldGroupByHotLoop(
 	var retSize int64
 
 	for i := int64(0); i < nq; i++ {
-		cursors := make([]int64, subSearchNum)
+		merge := newSearchMergeHeap(subSearchResultData, subSearchNqOffset, i)
+		var seenHits map[searchHitIdentity]struct{}
+		if subSearchNum > 1 {
+			seenHits = make(map[searchHitIdentity]struct{}, groupBound)
+		}
+		nextHit := func() (int, int64, bool) {
+			for {
+				subSearchIdx, resultDataIdx, ok := merge.Next()
+				if !ok {
+					return -1, -1, false
+				}
+				if seenHits != nil {
+					key := searchHitKeyAt(subSearchResultData[subSearchIdx], resultDataIdx)
+					if _, duplicate := seenHits[key]; duplicate {
+						continue
+					}
+					seenHits[key] = struct{}{}
+				}
+				return subSearchIdx, resultDataIdx, true
+			}
+		}
 		groupBuckets := make(map[uint64][]*multiGroupEntry)
 		skipGroups := make(map[uint64][]*multiGroupEntry)
 		distinctSkipped := int64(0)
@@ -320,21 +359,19 @@ func runMultiFieldGroupByHotLoop(
 
 		var j int64
 		for j = 0; j < groupBound; {
-			subSearchIdx, resultDataIdx := selectHighestScoreIndex(ctx, subSearchResultData, subSearchNqOffset, cursors, i)
-			if subSearchIdx == -1 {
+			subSearchIdx, resultDataIdx, ok := nextHit()
+			if !ok {
 				break
 			}
 			hash, values := subSearchKeyExtractors[subSearchIdx](int(resultDataIdx))
 
 			if offset > 0 {
 				if findMultiGroupEntry(skipGroups[hash], values) != nil {
-					cursors[subSearchIdx]++
 					continue
 				}
 				if distinctSkipped < offset {
 					skipGroups[hash] = append(skipGroups[hash], &multiGroupEntry{values: values})
 					distinctSkipped++
-					cursors[subSearchIdx]++
 					continue
 				}
 			}
@@ -364,7 +401,6 @@ func runMultiFieldGroupByHotLoop(
 				}
 				j++
 			}
-			cursors[subSearchIdx]++
 		}
 
 		if !isSearchAggregation {
@@ -695,21 +731,29 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 		maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 		// reducing nq * topk results
 		for i := int64(0); i < nq; i++ {
-			var (
-				// cursor of current data of each subSearch for merging the j-th data of TopK.
-				// sum(cursors) == j
-				cursors = make([]int64, subSearchNum)
-				j       int64
-			)
+			merge := newSearchMergeHeap(subSearchResultData, subSearchNqOffset, i)
+			seenHits := make(map[searchHitIdentity]struct{}, offset+limit)
+			nextHit := func() (int, int64, bool) {
+				for {
+					subSearchIdx, resultDataIdx, ok := merge.Next()
+					if !ok {
+						return -1, -1, false
+					}
+					key := searchHitKeyAt(subSearchResultData[subSearchIdx], resultDataIdx)
+					if _, duplicate := seenHits[key]; duplicate {
+						continue
+					}
+					seenHits[key] = struct{}{}
+					return subSearchIdx, resultDataIdx, true
+				}
+			}
+			var j int64
 
 			// skip offset results
 			for k := int64(0); k < offset; k++ {
-				subSearchIdx, _ := selectHighestScoreIndex(ctx, subSearchResultData, subSearchNqOffset, cursors, i)
-				if subSearchIdx == -1 {
+				if _, _, ok := nextHit(); !ok {
 					break
 				}
-
-				cursors[subSearchIdx]++
 			}
 
 			// keep limit results
@@ -717,8 +761,8 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 				// From all the sub-query result sets of the i-th query vector,
 				//   find the sub-query result set index of the score j-th data,
 				//   and the index of the data in schemapb.SearchResultData
-				subSearchIdx, resultDataIdx := selectHighestScoreIndex(ctx, subSearchResultData, subSearchNqOffset, cursors, i)
-				if subSearchIdx == -1 {
+				subSearchIdx, resultDataIdx, ok := nextHit()
+				if !ok {
 					break
 				}
 				score := subSearchResultData[subSearchIdx].Scores[resultDataIdx]
@@ -741,8 +785,6 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 					elemIdx := subSearchResultData[subSearchIdx].ElementIndices.GetData()[resultDataIdx]
 					ret.Results.ElementIndices.Data = append(ret.Results.ElementIndices.Data, elemIdx)
 				}
-
-				cursors[subSearchIdx]++
 			}
 			if realTopK != -1 && realTopK != j {
 				mlog.Warn(ctx, "Proxy Reduce Search Result", mlog.Err(merr.WrapErrParameterInvalidMsg("the length (topk) between all result of query is different")))

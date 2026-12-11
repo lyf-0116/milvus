@@ -25,6 +25,12 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 	}
 	info, err := node.MixCoord().GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: collectionID})
 	if err := merr.CheckRPCCall(info, err); err != nil {
+		if errors.Is(err, merr.ErrCollectionNotFound) && collectionStillExists(node, collectionID) {
+			// A newly created collection can become visible to RootCoord before
+			// its QueryView is published. Keep the request retryable instead of
+			// turning that handoff window into a terminal "collection not found".
+			return merr.Wrap(merr.ErrQueryViewNotReady, "query view is not ready for existing collection %d", collectionID)
+		}
 		if errors.IsAny(err, merr.ErrCollectionNotLoaded, merr.ErrCollectionNotFound) {
 			return err
 		}
@@ -36,4 +42,21 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 		}
 	}
 	return queryErr
+}
+
+// collectionStillExists separates a dropped collection from a QueryView that
+// has not caught up with an existing collection yet. A failed lookup is not
+// evidence of a drop, so the caller keeps the original view error and retries.
+func collectionStillExists(node taskmodel.TaskNode, collectionID int64) bool {
+	if node == nil || collectionID <= 0 {
+		return false
+	}
+	cache := node.GetMetaCache()
+	if cache == nil {
+		return false
+	}
+	if lookup, ok := cache.(interface{ HasCollectionID(int64) bool }); ok {
+		return lookup.HasCollectionID(collectionID)
+	}
+	return false
 }

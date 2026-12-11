@@ -283,6 +283,17 @@ func (m *MetaCache) liveLocked(collectionID typeutil.UniqueID) (*CollectionInfo,
 	return entry, ok
 }
 
+// HasCollectionID reports whether the cache already holds a live entry for the
+// collection. It never fills the cache and never performs an RPC, so callers can
+// use it to distinguish a dropped collection from a QueryView that is still
+// catching up without turning a read into another metadata lookup.
+func (m *MetaCache) HasCollectionID(collectionID typeutil.UniqueID) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	entry, ok := m.liveLocked(collectionID)
+	return ok && entry.isCollectionCached()
+}
+
 func (m *MetaCache) getCollection(database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

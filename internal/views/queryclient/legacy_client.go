@@ -193,27 +193,21 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 	}
 
 	collector := newLegacySearchCollector()
-	shardPlans := make([]ShardPlan, len(vchannels))
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range vchannels {
-		i := i
-		g.Go(func() error {
-			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req.Req,
-				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
-				Reducer:         collector,
-			})
-			if err != nil {
-				return err
-			}
-			shardPlans[i] = *plan
-			return nil
+	shardPlans, err := runShardFanout(ctx, len(vchannels), func(ctx context.Context, i int) (ShardPlan, error) {
+		plan, err := c.shardClient.Search(ctx, &ShardSearchRequest{
+			TotalChannelNum: int32(len(vchannels)),
+			VChannel:        vchannels[i],
+			Req:             req.Req,
+			MVCC:            req.MVCC,
+			BarrierMVCC:     req.BarrierMVCC,
+			Reducer:         collector,
 		})
-	}
-	if err := g.Wait(); err != nil {
+		if err != nil {
+			return ShardPlan{}, err
+		}
+		return *plan, nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	results, err := collector.Reduce(ctx, req.Req, shardPlans)
@@ -224,6 +218,61 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 		Results: results,
 		Plans:   shardPlans,
 	}, nil
+}
+
+type shardFanoutResult struct {
+	index int
+	plan  ShardPlan
+	err   error
+}
+
+// runShardFanout returns as soon as one shard fails instead of waiting for
+// every sibling RPC. The derived context cancels the siblings; the result
+// channel is buffered so a worker that only notices cancellation later cannot
+// block after the caller has already returned.
+func runShardFanout(
+	ctx context.Context,
+	count int,
+	run func(context.Context, int) (ShardPlan, error),
+) ([]ShardPlan, error) {
+	if count <= 0 {
+		return []ShardPlan{}, nil
+	}
+	if count == 1 {
+		plan, err := run(ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		return []ShardPlan{plan}, nil
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	results := make(chan shardFanoutResult, count)
+	for i := 0; i < count; i++ {
+		i := i
+		go func() {
+			plan, err := run(callCtx, i)
+			results <- shardFanoutResult{index: i, plan: plan, err: err}
+		}()
+	}
+
+	plans := make([]ShardPlan, count)
+	for remaining := count; remaining > 0; remaining-- {
+		select {
+		case result := <-results:
+			if result.err != nil {
+				return nil, result.err
+			}
+			plans[result.index] = result.plan
+		case <-callCtx.Done():
+			if cause := context.Cause(callCtx); cause != nil {
+				return nil, cause
+			}
+			return nil, callCtx.Err()
+		}
+	}
+	return plans, nil
 }
 
 // openVchannelStreams coordinates cancellation only until all shard streams open.
@@ -354,27 +403,21 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	}
 
 	collector := newLegacyQueryCollector()
-	shardPlans := make([]ShardPlan, len(vchannels))
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range vchannels {
-		i := i
-		g.Go(func() error {
-			plan, err := c.shardClient.Query(gCtx, &ShardQueryRequest{
-				VChannel:    vchannels[i],
-				Req:         req.Req,
-				Schema:      req.Schema,
-				MVCC:        req.MVCC,
-				BarrierMVCC: req.BarrierMVCC,
-				Reducer:     collector,
-			})
-			if err != nil {
-				return err
-			}
-			shardPlans[i] = *plan
-			return nil
+	shardPlans, err := runShardFanout(ctx, len(vchannels), func(ctx context.Context, i int) (ShardPlan, error) {
+		plan, err := c.shardClient.Query(ctx, &ShardQueryRequest{
+			VChannel:    vchannels[i],
+			Req:         req.Req,
+			Schema:      req.Schema,
+			MVCC:        req.MVCC,
+			BarrierMVCC: req.BarrierMVCC,
+			Reducer:     collector,
 		})
-	}
-	if err := g.Wait(); err != nil {
+		if err != nil {
+			return ShardPlan{}, err
+		}
+		return *plan, nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	results, err := collector.Reduce(ctx, req, shardPlans)
